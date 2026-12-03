@@ -9,6 +9,8 @@ import type {
 import { WebSocketClient, type WebSocketStatus } from '../transport/WebSocketClient'
 import { WebRtcManager, type WebRtcOptions, type WebRtcState } from '../webrtc/WebRtcManager'
 import { SYNC_CONFIG } from '../config/syncConfig'
+import { canonicalizeToBytes } from '../crypto/canonicalize'
+import { uint8ArrayToBase64Url } from '../crypto/base64url'
 
 export type StorageMode = 'ephemeral' | 'temporary' | 'history'
 export type SessionPhase = 'unpaired' | 'creating' | 'joining' | 'waiting_for_peer' | 'paired'
@@ -330,25 +332,94 @@ export class ClipSyncService {
     this.notifyState()
 
     try {
-      await this.initKeys()
+      const keys = await this.initKeys()
       await this.wsClient.ensureConnected()
 
+      const challengeRequestId = 'req-rc-' + Date.now()
+      const challengeResponse = this.waitForWsMessage('sync.resume.challenge', challengeRequestId)
+      const challengeSent = this.wsClient.send({
+        v: 1,
+        action: 'sync.resume.challenge',
+        requestId: challengeRequestId,
+        sessionId: this.sessionId,
+        deviceId: this.deviceId,
+      })
+      if (!challengeSent) {
+        void challengeResponse.catch(() => {})
+        throw new Error('Could not send session resume challenge')
+      }
+
+      const challengeMessage = await challengeResponse
+      if (challengeMessage.status !== 'OK' || !challengeMessage.data) {
+        throw new Error((challengeMessage.errorMessage as string) || 'Could not obtain a session resume challenge')
+      }
+      const challengeData = challengeMessage.data as Record<string, unknown>
+      const connectionId = challengeData.connectionId
+      if (typeof connectionId !== 'string' || connectionId.length === 0) {
+        throw new Error('The server returned an invalid session resume challenge')
+      }
+
+      // Bind proof to the API Gateway connection: a signature for one socket
+      // cannot be replayed to authenticate another socket.
+      const proof = canonicalizeToBytes({
+        connectionId,
+        deviceId: this.deviceId,
+        purpose: 'clipsync-session-resume-v1',
+        sessionId: this.sessionId,
+      })
+      const signature = await crypto.subtle.sign(
+        { name: 'ECDSA', hash: { name: 'SHA-256' } },
+        keys.signingKeyPair.privateKey,
+        proof as unknown as BufferSource
+      )
+
       const requestId = 'req-r-' + Date.now()
-      const resumeFrame = {
+      const resumeResponse = this.waitForWsMessage('sync.resume', requestId)
+      const resumeSent = this.wsClient.send({
         v: 1,
         action: 'sync.resume',
         requestId,
         sessionId: this.sessionId,
         deviceId: this.deviceId,
+        resumeSignature: uint8ArrayToBase64Url(new Uint8Array(signature)),
+      })
+      if (!resumeSent) {
+        void resumeResponse.catch(() => {})
+        throw new Error('Could not send the signed session resume request')
       }
 
-      this.wsClient.send(resumeFrame)
+      const response = await resumeResponse
+      if (response.status !== 'OK') {
+        throw new Error((response.errorMessage as string) || 'Failed to resume session')
+      }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to resume session'
       this.error = message
       this.phase = 'unpaired'
       this.notifyState()
     }
+  }
+
+  private waitForWsMessage(
+    action: string,
+    requestId: string,
+    timeoutMs = 10000
+  ): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      let unsubscribe: (() => void) | null = null
+      const timer = setTimeout(() => {
+        if (unsubscribe) unsubscribe()
+        reject(new Error(`Timed out waiting for ${action} response`))
+      }, timeoutMs)
+
+      unsubscribe = this.wsClient.onMessage((message) => {
+        if (message.action === action && message.requestId === requestId) {
+          clearTimeout(timer)
+          if (unsubscribe) unsubscribe()
+          resolve(message)
+        }
+      })
+    })
   }
 
   public async closeSession(): Promise<void> {
@@ -428,7 +499,8 @@ export class ClipSyncService {
     const queue = [...this.pendingQueue]
     this.pendingQueue = []
 
-    for (const item of queue) {
+    for (let index = 0; index < queue.length; index++) {
+      const item = queue[index]
       let sent = false
       if (this.webRtcManager && this.webRtcManager.isOpen()) {
         sent = this.webRtcManager.send(JSON.stringify(item.wireFrame))
@@ -439,9 +511,14 @@ export class ClipSyncService {
         if (sent) this.transportMode = 'relay'
       }
       if (!sent) {
-        // Re-queue remaining items if transport dropped again
-        this.pendingQueue.unshift(item)
+        // Keep the failed item and everything after it in their original order.
+        this.pendingQueue = [...queue.slice(index), ...this.pendingQueue]
         break
+      }
+
+      this.markSnapshotSent(item.header, item.content)
+      if (this.storageMode === 'history') {
+        this.recordHistoryRevision(item.header, item.wireFrame as unknown as WireMessage)
       }
     }
     this.notifyState()
@@ -556,18 +633,16 @@ export class ClipSyncService {
       }
 
       if (!sent) {
-        // Offline Queuing (Phase 8): Store for auto-flush on reconnection
+        // Queueing is not delivery. Leave lastSynced* untouched until a transport accepts it.
         this.pendingQueue.push({
           wireFrame: wireFrame as unknown as Record<string, unknown>,
           content: this.content,
           header,
         })
+      } else {
+        this.markSnapshotSent(header, this.content)
       }
-
-      this.lastSyncedContent = this.content
-      this.lastSyncedMessageId = header.messageId
-      this.lastSyncedAt = new Date()
-      if (this.storageMode === 'history') {
+      if (sent && this.storageMode === 'history') {
         this.revisions = [
           ...this.revisions,
           {
@@ -589,6 +664,27 @@ export class ClipSyncService {
       setTimeout(() => this.setSyncing(false), 500)
       this.notifyState()
     }
+  }
+
+  private markSnapshotSent(header: SnapshotHeader, content: string): void {
+    this.lastSyncedContent = content
+    this.lastSyncedMessageId = header.messageId
+    this.lastSyncedAt = new Date()
+  }
+
+  private recordHistoryRevision(header: SnapshotHeader, wireMsg: WireMessage): void {
+    this.revisions = [
+      ...this.revisions,
+      {
+        messageId: header.messageId,
+        logicalClock: header.logicalClock,
+        createdAt: new Date().toISOString(),
+        payloadCiphertext: wireMsg.payload.ciphertext,
+        payloadNonce: wireMsg.payload.nonce,
+        snapshotSignature: wireMsg.snapshotSignature,
+        keyEnvelopesJson: JSON.stringify(wireMsg.keyEnvelopes),
+      },
+    ]
   }
 
   public onStateChange(listener: StateListener): () => void {
@@ -988,6 +1084,23 @@ export class ClipSyncService {
         }
         if (typeof data.retentionDays === 'number') {
           this.retentionDays = data.retentionDays
+        }
+        this.peers = {}
+        if (Array.isArray(data.peers)) {
+          for (const peer of data.peers as Record<string, unknown>[]) {
+            const peerDeviceId = peer.deviceId as string
+            const publicSigningKeyB64 = peer.publicSigningKeyB64 as string
+            const publicHpkeKeyB64 = peer.publicHpkeKeyB64 as string
+            if (peerDeviceId && publicSigningKeyB64 && publicHpkeKeyB64 && peerDeviceId !== this.deviceId) {
+              this.peers[peerDeviceId] = { deviceId: peerDeviceId, publicSigningKeyB64, publicHpkeKeyB64 }
+              this.setupWebRtc(peerDeviceId, this.deviceId < peerDeviceId)
+              if (this.deviceKeys && this.sessionId) {
+                void this.cryptoProvider.deriveSAS(this.sessionId, this.deviceKeys.publicSigningKeyB64, publicSigningKeyB64)
+                  .then((sas) => { this.sas = sas; this.notifyState() })
+                  .catch(() => {})
+              }
+            }
+          }
         }
         this.phase = 'paired'
 

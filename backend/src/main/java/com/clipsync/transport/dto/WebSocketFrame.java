@@ -22,6 +22,7 @@ public record WebSocketFrame(
     String targetDeviceId,
     JsonNode signal,
     String autoPairingToken,
-    String deviceName
+    String deviceName,
+    String resumeSignature
 ) {
 }

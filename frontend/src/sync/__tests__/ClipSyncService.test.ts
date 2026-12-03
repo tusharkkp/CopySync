@@ -292,18 +292,33 @@ describe('SYNC: ClipSyncService Domain Suite', () => {
     expect(state.sessionId).toBeNull()
   })
 
-  it('resumes session and loads history revisions', async () => {
-    await service.resumeSession('sess-resume-test')
-    expect(mockWs.sentData.length).toBe(1)
+  it('resumes session with a connection-bound signature and loads history revisions', async () => {
+    const resumePromise = service.resumeSession('sess-resume-test')
+    await vi.waitFor(() => expect(mockWs.sentData.length).toBe(1))
 
-    const sent = JSON.parse(mockWs.sentData[0])
+    const challengeRequest = JSON.parse(mockWs.sentData[0])
+    expect(challengeRequest.action).toBe('sync.resume.challenge')
+    expect(challengeRequest.sessionId).toBe('sess-resume-test')
+    mockWs.simulateMessage({
+      status: 'OK',
+      action: 'sync.resume.challenge',
+      requestId: challengeRequest.requestId,
+      data: { connectionId: 'test-api-connection' },
+    })
+
+    await vi.waitFor(() => expect(mockWs.sentData.length).toBe(2))
+    const sent = JSON.parse(mockWs.sentData[1])
     expect(sent.action).toBe('sync.resume')
     expect(sent.sessionId).toBe('sess-resume-test')
+    expect(sent.deviceId).toBe('dev-laptop-01')
+    expect(typeof sent.resumeSignature).toBe('string')
+    expect(sent.resumeSignature.length).toBeGreaterThan(0)
 
     // Simulate backend response with revisions
     mockWs.simulateMessage({
       status: 'OK',
       action: 'sync.resume',
+      requestId: sent.requestId,
       data: {
         sessionId: 'sess-resume-test',
         storageMode: 'HISTORY',
@@ -338,6 +353,7 @@ describe('SYNC: ClipSyncService Domain Suite', () => {
       },
     })
 
+    await resumePromise
     const state = service.getState()
     expect(state.storageMode).toBe('history')
     expect(state.retentionDays).toBe(30)
@@ -375,6 +391,7 @@ describe('SYNC: ClipSyncService Domain Suite', () => {
     await vi.waitFor(() => {
       expect(service.getState().pendingQueueLength).toBe(1)
     })
+    expect(service.getState().lastSyncedAt).toBeNull()
     expect(mockWs.sentData.length).toBe(0)
 
     // 4. Reconnect transport
@@ -384,6 +401,7 @@ describe('SYNC: ClipSyncService Domain Suite', () => {
 
     await vi.waitFor(() => {
       expect(service.getState().pendingQueueLength).toBe(0)
+      expect(service.getState().lastSyncedAt).not.toBeNull()
       expect(newMockWs.sentData.length).toBeGreaterThan(0)
     })
     const sent = JSON.parse(newMockWs.sentData[0])

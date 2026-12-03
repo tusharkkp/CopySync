@@ -98,7 +98,7 @@ export const App: React.FC = () => {
 
   const handleLoadSample = () => {
     setContent(
-      '// Confidential AWS API Credentials\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n\n// Verified end-to-end encrypted synchronization via WebRTC'
+      '// Example configuration (use local environment variables)\nAWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID\nAWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY\n\n// Verified end-to-end encrypted synchronization via WebRTC'
     )
   }
 

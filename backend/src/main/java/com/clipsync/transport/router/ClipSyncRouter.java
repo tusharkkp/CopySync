@@ -29,10 +29,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+import java.util.Base64;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
@@ -154,6 +161,7 @@ public class ClipSyncRouter {
             case "ip.announce" -> handleIpAnnounce(connectionId, frame, sourceIp);
             case "ip.probe" -> handleIpProbe(connectionId, frame, sourceIp);
             case "session.close" -> handleSessionClose(connectionId, frame);
+            case "sync.resume.challenge" -> handleSyncResumeChallenge(connectionId, frame);
             case "sync.resume" -> handleSyncResume(connectionId, frame);
             case "device.revoke" -> handleDeviceRevoke(connectionId, frame);
             case "clipboard.update" -> handleClipboardUpdate(connectionId, frame, body);
@@ -334,6 +342,9 @@ public class ClipSyncRouter {
         if (frame.sessionId() == null || frame.deviceId() == null) {
             return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId and deviceId required");
         }
+        if (!isAuthorizedSessionConnection(connectionId, frame.sessionId(), frame.deviceId())) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Connection is not bound to the announcing device in this session");
+        }
 
         Optional<Session> optSession = sessionRepository.findById(frame.sessionId());
         if (optSession.isEmpty()) {
@@ -432,8 +443,8 @@ public class ClipSyncRouter {
     }
 
     private APIGatewayV2WebSocketResponse handleClipboardUpdate(String connectionId, WebSocketFrame frame, String rawBody) {
-        if (frame.sessionId() == null || frame.header() == null || frame.payload() == null) {
-            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "Header and payload required");
+        if (frame.sessionId() == null || frame.header() == null || frame.payload() == null || frame.deviceId() == null) {
+            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId, deviceId, header, and payload required");
         }
 
         Optional<Session> optSession = sessionRepository.findById(frame.sessionId());
@@ -447,7 +458,10 @@ public class ClipSyncRouter {
         JsonNode payload = frame.payload();
 
         String messageId = header.get("messageId").asText();
-        String senderDeviceId = header.get("senderDeviceId").asText();
+        String senderDeviceId = header.path("senderDeviceId").asText("");
+        if (!frame.deviceId().equals(senderDeviceId)) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Frame deviceId does not match snapshot sender");
+        }
         long logicalClock = header.get("logicalClock").asLong();
         String baseRevisionId = header.has("baseRevisionId") ? header.get("baseRevisionId").asText() : "";
         int keyEpoch = header.has("keyEpoch") ? header.get("keyEpoch").asInt() : 1;
@@ -462,8 +476,11 @@ public class ClipSyncRouter {
         if (senderDeviceOpt.get().status() == DeviceStatus.REVOKED) {
             return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device has been revoked from session");
         }
-        if (keyEpoch < session.keyEpoch()) {
-            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Stale key epoch");
+        if (!isAuthorizedSessionConnection(connectionId, frame.sessionId(), senderDeviceId)) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Connection is not bound to the snapshot sender");
+        }
+        if (keyEpoch != session.keyEpoch()) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Clipboard update key epoch does not match the current session epoch");
         }
 
         String ciphertext = payload.get("ciphertext").asText();
@@ -519,8 +536,8 @@ public class ClipSyncRouter {
     }
 
     private APIGatewayV2WebSocketResponse handleClipboardRead(String connectionId, WebSocketFrame frame) {
-        if (frame.sessionId() == null) {
-            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId required");
+        if (frame.sessionId() == null || frame.deviceId() == null) {
+            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId and deviceId required");
         }
 
         Optional<Session> optSession = sessionRepository.findById(frame.sessionId());
@@ -529,11 +546,15 @@ public class ClipSyncRouter {
         }
 
         Session session = optSession.get();
-        if (frame.deviceId() != null) {
-            Optional<Device> devOpt = deviceRepository.findBySessionAndDeviceId(session.sessionId(), frame.deviceId());
-            if (devOpt.isPresent() && devOpt.get().status() == DeviceStatus.REVOKED) {
-                return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device has been revoked from session");
-            }
+        if (!isAuthorizedSessionConnection(connectionId, session.sessionId(), frame.deviceId())) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Connection is not bound to this session device");
+        }
+        Optional<Device> devOpt = deviceRepository.findBySessionAndDeviceId(session.sessionId(), frame.deviceId());
+        if (devOpt.isEmpty()) {
+            return buildErrorResponse(404, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_NOT_FOUND, "Device not found in session");
+        }
+        if (devOpt.get().status() == DeviceStatus.REVOKED) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device has been revoked from session");
         }
 
         Optional<ClipboardSnapshot> snapshot = clipboardRepository.findLatest(session);
@@ -551,8 +572,11 @@ public class ClipSyncRouter {
     }
 
     private APIGatewayV2WebSocketResponse handleSessionClose(String connectionId, WebSocketFrame frame) {
-        if (frame.sessionId() == null) {
-            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId required");
+        if (frame.sessionId() == null || frame.deviceId() == null) {
+            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId and deviceId required");
+        }
+        if (!isAuthorizedSessionConnection(connectionId, frame.sessionId(), frame.deviceId())) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Connection is not authorized to close this session");
         }
 
         String sessionId = frame.sessionId();
@@ -582,9 +606,36 @@ public class ClipSyncRouter {
         return buildOkResponse(frame.action(), frame.requestId(), data);
     }
 
+    private APIGatewayV2WebSocketResponse handleSyncResumeChallenge(String connectionId, WebSocketFrame frame) {
+        if (connectionId == null || frame.sessionId() == null || frame.deviceId() == null) {
+            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER,
+                "sessionId and deviceId are required for a resume challenge");
+        }
+
+        Optional<Session> session = sessionRepository.findById(frame.sessionId());
+        if (session.isEmpty()) {
+            return buildErrorResponse(404, frame.action(), frame.requestId(), ProtocolErrorCode.SESSION_NOT_FOUND, "Session not found");
+        }
+
+        Optional<Device> device = deviceRepository.findBySessionAndDeviceId(frame.sessionId(), frame.deviceId());
+        if (device.isEmpty()) {
+            return buildErrorResponse(404, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_NOT_FOUND, "Device not found in session");
+        }
+        if (device.get().status() != DeviceStatus.ACTIVE) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device is not active in this session");
+        }
+
+        // API Gateway supplies this connection ID; the client must prove it owns
+        // the registered signing key before the server binds this socket to a device.
+        ObjectNode data = objectMapper.createObjectNode();
+        data.put("connectionId", connectionId);
+        return buildOkResponse(frame.action(), frame.requestId(), data);
+    }
+
     private APIGatewayV2WebSocketResponse handleSyncResume(String connectionId, WebSocketFrame frame) {
-        if (frame.sessionId() == null) {
-            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId required");
+        if (connectionId == null || frame.sessionId() == null || frame.deviceId() == null) {
+            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER,
+                "sessionId and deviceId are required");
         }
 
         Optional<Session> optSession = sessionRepository.findById(frame.sessionId());
@@ -593,18 +644,45 @@ public class ClipSyncRouter {
         }
 
         Session session = optSession.get();
-        if (frame.deviceId() != null) {
-            Optional<Device> devOpt = deviceRepository.findBySessionAndDeviceId(session.sessionId(), frame.deviceId());
-            if (devOpt.isPresent() && devOpt.get().status() == DeviceStatus.REVOKED) {
-                return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device has been revoked from session");
-            }
+        Optional<Device> resumeDevice = deviceRepository.findBySessionAndDeviceId(session.sessionId(), frame.deviceId());
+        if (resumeDevice.isEmpty()) {
+            return buildErrorResponse(404, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_NOT_FOUND, "Device not found in session");
         }
+        if (resumeDevice.get().status() != DeviceStatus.ACTIVE) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device is not active in this session");
+        }
+        if (frame.resumeSignature() == null) {
+            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER,
+                "resumeSignature is required");
+        }
+        if (!verifyResumeSignature(resumeDevice.get(), connectionId, frame.sessionId(), frame.deviceId(), frame.resumeSignature())) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Invalid device signature for session resume");
+        }
+
+        // Re-bind the new API Gateway connection only after verifying possession
+        // of the registered ECDSA key. A device ID alone is never authentication.
+        long connectionTtl = Instant.now().getEpochSecond() + (2 * 3600);
+        connectionRepository.save(new Connection(
+            connectionId, session.sessionId(), frame.deviceId(), Instant.now(), connectionTtl
+        ));
 
         ObjectNode data = objectMapper.createObjectNode();
         data.put("sessionId", session.sessionId());
         data.put("storageMode", session.storageMode().name());
         data.put("retentionDays", session.retentionDays());
         data.put("keyEpoch", session.keyEpoch());
+
+        ArrayNode peersArray = objectMapper.createArrayNode();
+        for (Device peer : deviceRepository.findActiveDevices(session.sessionId())) {
+            if (!peer.deviceId().equals(frame.deviceId())) {
+                ObjectNode peerNode = objectMapper.createObjectNode();
+                peerNode.put("deviceId", peer.deviceId());
+                peerNode.put("publicSigningKeyB64", peer.publicSigningKeyB64());
+                peerNode.put("publicHpkeKeyB64", peer.publicHpkeKeyB64());
+                peersArray.add(peerNode);
+            }
+        }
+        data.set("peers", peersArray);
 
         if (session.storageMode() == StorageMode.EPHEMERAL) {
             data.putNull("latestSnapshot");
@@ -614,39 +692,98 @@ public class ClipSyncRouter {
 
         Optional<ClipboardSnapshot> latest = clipboardRepository.findLatest(session);
         if (latest.isPresent()) {
-            ClipboardSnapshot s = latest.get();
-            ObjectNode snapNode = objectMapper.createObjectNode();
-            snapNode.put("messageId", s.messageId());
-            snapNode.put("logicalClock", s.logicalClock());
-            snapNode.put("payloadCiphertext", s.payloadCiphertext());
-            snapNode.put("payloadNonce", s.payloadNonce());
-            snapNode.put("snapshotSignature", s.snapshotSignature());
-            snapNode.put("keyEnvelopesJson", s.keyEnvelopesJson());
-            data.set("latestSnapshot", snapNode);
+            ClipboardSnapshot snapshot = latest.get();
+            ObjectNode snapshotNode = objectMapper.createObjectNode();
+            snapshotNode.put("messageId", snapshot.messageId());
+            snapshotNode.put("logicalClock", snapshot.logicalClock());
+            snapshotNode.put("payloadCiphertext", snapshot.payloadCiphertext());
+            snapshotNode.put("payloadNonce", snapshot.payloadNonce());
+            snapshotNode.put("snapshotSignature", snapshot.snapshotSignature());
+            snapshotNode.put("keyEnvelopesJson", snapshot.keyEnvelopesJson());
+            data.set("latestSnapshot", snapshotNode);
         } else {
             data.putNull("latestSnapshot");
         }
 
         if (session.storageMode() == StorageMode.HISTORY) {
             List<ClipboardSnapshot> revisions = clipboardRepository.listRevisions(session);
-            ArrayNode revArray = objectMapper.createArrayNode();
-            for (ClipboardSnapshot rev : revisions) {
-                ObjectNode rNode = objectMapper.createObjectNode();
-                rNode.put("messageId", rev.messageId());
-                rNode.put("logicalClock", rev.logicalClock());
-                rNode.put("createdAt", rev.createdAt().toString());
-                rNode.put("payloadCiphertext", rev.payloadCiphertext());
-                rNode.put("payloadNonce", rev.payloadNonce());
-                rNode.put("snapshotSignature", rev.snapshotSignature());
-                rNode.put("keyEnvelopesJson", rev.keyEnvelopesJson());
-                revArray.add(rNode);
+            ArrayNode revisionArray = objectMapper.createArrayNode();
+            for (ClipboardSnapshot revision : revisions) {
+                ObjectNode revisionNode = objectMapper.createObjectNode();
+                revisionNode.put("messageId", revision.messageId());
+                revisionNode.put("logicalClock", revision.logicalClock());
+                revisionNode.put("createdAt", revision.createdAt().toString());
+                revisionNode.put("payloadCiphertext", revision.payloadCiphertext());
+                revisionNode.put("payloadNonce", revision.payloadNonce());
+                revisionNode.put("snapshotSignature", revision.snapshotSignature());
+                revisionNode.put("keyEnvelopesJson", revision.keyEnvelopesJson());
+                revisionArray.add(revisionNode);
             }
-            data.set("revisions", revArray);
+            data.set("revisions", revisionArray);
         } else {
             data.putArray("revisions");
         }
 
         return buildOkResponse(frame.action(), frame.requestId(), data);
+    }
+
+    private boolean verifyResumeSignature(Device device, String connectionId, String sessionId,
+                                          String deviceId, String signatureBase64Url) {
+        try {
+            byte[] publicKeyBytes = Base64.getUrlDecoder().decode(device.publicSigningKeyB64());
+            PublicKey publicKey = KeyFactory.getInstance("EC")
+                .generatePublic(new X509EncodedKeySpec(publicKeyBytes));
+
+            byte[] signatureBytes = Base64.getUrlDecoder().decode(signatureBase64Url);
+            // Web Crypto returns the P-256 signature as fixed-width r||s (64 bytes).
+            // DER is also accepted for Java clients and interoperability tests.
+            byte[] derSignature = signatureBytes.length == 64
+                ? rawEcdsaSignatureToDer(signatureBytes)
+                : signatureBytes;
+
+            String canonicalPayload = "{\"connectionId\":" + objectMapper.writeValueAsString(connectionId)
+                + ",\"deviceId\":" + objectMapper.writeValueAsString(deviceId)
+                + ",\"purpose\":\"clipsync-session-resume-v1\",\"sessionId\":"
+                + objectMapper.writeValueAsString(sessionId) + "}";
+
+            Signature verifier = Signature.getInstance("SHA256withECDSA");
+            verifier.initVerify(publicKey);
+            verifier.update(canonicalPayload.getBytes(StandardCharsets.UTF_8));
+            return verifier.verify(derSignature);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private byte[] rawEcdsaSignatureToDer(byte[] rawSignature) {
+        if (rawSignature.length != 64) {
+            throw new IllegalArgumentException("P-256 signature must be 64 bytes");
+        }
+        byte[] r = derInteger(Arrays.copyOfRange(rawSignature, 0, 32));
+        byte[] s = derInteger(Arrays.copyOfRange(rawSignature, 32, 64));
+        ByteArrayOutputStream sequence = new ByteArrayOutputStream();
+        sequence.write(0x30);
+        sequence.write(r.length + s.length);
+        sequence.writeBytes(r);
+        sequence.writeBytes(s);
+        return sequence.toByteArray();
+    }
+
+    private byte[] derInteger(byte[] value) {
+        int firstNonZero = 0;
+        while (firstNonZero < value.length - 1 && value[firstNonZero] == 0) {
+            firstNonZero++;
+        }
+        byte[] magnitude = Arrays.copyOfRange(value, firstNonZero, value.length);
+        boolean needsLeadingZero = (magnitude[0] & 0x80) != 0;
+        ByteArrayOutputStream integer = new ByteArrayOutputStream();
+        integer.write(0x02);
+        integer.write(magnitude.length + (needsLeadingZero ? 1 : 0));
+        if (needsLeadingZero) {
+            integer.write(0x00);
+        }
+        integer.writeBytes(magnitude);
+        return integer.toByteArray();
     }
 
     private APIGatewayV2WebSocketResponse handleDeviceRevoke(String connectionId, WebSocketFrame frame) {
@@ -660,6 +797,9 @@ public class ClipSyncRouter {
         }
 
         Session session = optSession.get();
+        if (!isAuthorizedSessionConnection(connectionId, session.sessionId(), frame.deviceId())) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Connection is not bound to the requesting device");
+        }
 
         Optional<Device> callerOpt = deviceRepository.findBySessionAndDeviceId(session.sessionId(), frame.deviceId());
         if (callerOpt.isEmpty()) {
@@ -707,15 +847,19 @@ public class ClipSyncRouter {
     }
 
     private APIGatewayV2WebSocketResponse handleSignaling(String connectionId, WebSocketFrame frame, String rawBody) {
-        if (frame.sessionId() == null || frame.targetDeviceId() == null) {
-            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId and targetDeviceId required");
+        if (frame.sessionId() == null || frame.targetDeviceId() == null || frame.deviceId() == null) {
+            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER, "sessionId, deviceId, and targetDeviceId required");
+        }
+        if (!isAuthorizedSessionConnection(connectionId, frame.sessionId(), frame.deviceId())) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Connection is not bound to the signaling sender");
         }
 
-        if (frame.deviceId() != null) {
-            Optional<Device> senderOpt = deviceRepository.findBySessionAndDeviceId(frame.sessionId(), frame.deviceId());
-            if (senderOpt.isPresent() && senderOpt.get().status() == DeviceStatus.REVOKED) {
-                return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device has been revoked from session");
-            }
+        Optional<Device> senderOpt = deviceRepository.findBySessionAndDeviceId(frame.sessionId(), frame.deviceId());
+        if (senderOpt.isEmpty()) {
+            return buildErrorResponse(404, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_NOT_FOUND, "Sender device not found");
+        }
+        if (senderOpt.get().status() == DeviceStatus.REVOKED) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device has been revoked from session");
         }
 
         List<Connection> peers = connectionRepository.findActiveBySessionId(frame.sessionId());
@@ -730,6 +874,16 @@ public class ClipSyncRouter {
         data.put("targetDeviceId", frame.targetDeviceId());
 
         return buildOkResponse(frame.action(), frame.requestId(), data);
+    }
+
+    private boolean isAuthorizedSessionConnection(String connectionId, String sessionId, String deviceId) {
+        if (connectionId == null || sessionId == null || deviceId == null) {
+            return false;
+        }
+        return connectionRepository.findByConnectionId(connectionId)
+            .filter(connection -> sessionId.equals(connection.sessionId())
+                && deviceId.equals(connection.deviceId()))
+            .isPresent();
     }
 
     private APIGatewayV2WebSocketResponse buildOkResponse(String action, String requestId, JsonNode data) {

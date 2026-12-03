@@ -27,6 +27,7 @@ public class FrameValidator {
         "signaling.answer",
         "signaling.ice",
         "session.close",
+        "sync.resume.challenge",
         "sync.resume",
         "device.revoke"
     );
@@ -77,9 +78,48 @@ public class FrameValidator {
             );
         }
 
-        // If clipboard snapshot is present, enforce <= 64 KiB
-        if (frame.header() != null && frame.header().has("plaintextBytes")) {
-            int plaintextBytes = frame.header().get("plaintextBytes").asInt();
+        // Validate clipboard update structure before the router dereferences nested fields.
+        if ("clipboard.update".equals(frame.action())) {
+            var header = frame.header();
+            var payload = frame.payload();
+            if (frame.sessionId() == null || header == null || !header.isObject()
+                || !header.path("messageId").isTextual()
+                || !header.path("senderDeviceId").isTextual()
+                || !header.path("sessionId").isTextual()
+                || !header.path("logicalClock").isIntegralNumber()
+                || !header.path("logicalClock").canConvertToLong()
+                || header.path("logicalClock").asLong() < 0
+                || !header.path("keyEpoch").isIntegralNumber()
+                || !header.path("keyEpoch").canConvertToInt()
+                || header.path("keyEpoch").asInt() < 1
+                || !header.path("contentType").isTextual()
+                || !header.path("plaintextBytes").isIntegralNumber()
+                || !header.path("plaintextBytes").canConvertToInt()
+                || payload == null || !payload.isObject()
+                || !"A256GCM".equals(payload.path("algorithm").asText())
+                || !payload.path("nonce").isTextual()
+                || !payload.path("ciphertext").isTextual()
+                || frame.snapshotSignature() == null
+                || frame.keyEnvelopes() == null || !frame.keyEnvelopes().isArray()) {
+                throw new ValidationException(
+                    ProtocolErrorCode.MISSING_PARAMETER,
+                    "clipboard.update requires a complete header, A256GCM payload, snapshotSignature, and keyEnvelopes array"
+                );
+            }
+            if (!frame.sessionId().equals(header.path("sessionId").asText())) {
+                throw new ValidationException(
+                    ProtocolErrorCode.MISSING_PARAMETER,
+                    "Frame sessionId must match header.sessionId"
+                );
+            }
+
+            int plaintextBytes = header.path("plaintextBytes").asInt();
+            if (plaintextBytes < 0) {
+                throw new ValidationException(
+                    ProtocolErrorCode.MISSING_PARAMETER,
+                    "header.plaintextBytes must not be negative"
+                );
+            }
             if (plaintextBytes > MAX_SNAPSHOT_BYTES) {
                 throw new ValidationException(
                     ProtocolErrorCode.PAYLOAD_TOO_LARGE,
