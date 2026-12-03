@@ -459,9 +459,8 @@ public class ClipSyncRouter {
 
         String messageId = header.get("messageId").asText();
         String senderDeviceId = header.path("senderDeviceId").asText("");
-        if (!frame.deviceId().equals(senderDeviceId)
-            || !isAuthorizedSessionConnection(connectionId, frame.sessionId(), senderDeviceId)) {
-            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Connection is not bound to the snapshot sender");
+        if (!frame.deviceId().equals(senderDeviceId)) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Frame deviceId does not match snapshot sender");
         }
         long logicalClock = header.get("logicalClock").asLong();
         String baseRevisionId = header.has("baseRevisionId") ? header.get("baseRevisionId").asText() : "";
@@ -476,6 +475,9 @@ public class ClipSyncRouter {
         }
         if (senderDeviceOpt.get().status() == DeviceStatus.REVOKED) {
             return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device has been revoked from session");
+        }
+        if (!isAuthorizedSessionConnection(connectionId, frame.sessionId(), senderDeviceId)) {
+            return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Connection is not bound to the snapshot sender");
         }
         if (keyEpoch != session.keyEpoch()) {
             return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Clipboard update key epoch does not match the current session epoch");

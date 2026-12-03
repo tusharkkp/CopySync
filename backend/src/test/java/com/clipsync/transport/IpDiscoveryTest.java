@@ -2,6 +2,7 @@ package com.clipsync.transport;
 
 import com.amazonaws.services.lambda.runtime.events.APIGatewayV2WebSocketEvent;
 import com.amazonaws.services.lambda.runtime.events.APIGatewayV2WebSocketResponse;
+import com.clipsync.connection.Connection;
 import com.clipsync.connection.InMemoryConnectionRepository;
 import com.clipsync.device.InMemoryDeviceRepository;
 import com.clipsync.discovery.InMemoryIpDiscoveryRepository;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -90,7 +92,11 @@ class IpDiscoveryTest {
             "key-hpke-a",
             com.clipsync.device.DeviceRole.INITIATOR,
             com.clipsync.device.DeviceStatus.ACTIVE,
-            java.time.Instant.now()
+            Instant.now()
+        ));
+        connectionRepo.save(new Connection(
+            "conn-a", "sess-wifi-01", "dev-laptop-a", Instant.now(),
+            Instant.now().plusSeconds(7200).getEpochSecond()
         ));
 
         // 2. Host announces session on public IP 203.0.113.50
@@ -166,6 +172,19 @@ class IpDiscoveryTest {
     @DisplayName("Device on DIFFERENT IP cannot discover or auto-join session")
     void testDifferentIpCannotDiscoverOrAutoJoin() throws Exception {
         sessionRepo.save(Session.create("sess-wifi-02", StorageMode.EPHEMERAL, 0));
+        deviceRepo.save(new com.clipsync.device.Device(
+            "dev-laptop-a",
+            "sess-wifi-02",
+            "key-signing-a",
+            "key-hpke-a",
+            com.clipsync.device.DeviceRole.INITIATOR,
+            com.clipsync.device.DeviceStatus.ACTIVE,
+            Instant.now()
+        ));
+        connectionRepo.save(new Connection(
+            "conn-a", "sess-wifi-02", "dev-laptop-a", Instant.now(),
+            Instant.now().plusSeconds(7200).getEpochSecond()
+        ));
 
         // Announce on IP 203.0.113.50
         String announceJson = """

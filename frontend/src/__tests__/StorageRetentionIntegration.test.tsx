@@ -162,6 +162,16 @@ class SimulatedDynamoRelay {
       return
     }
 
+    if (action === 'sync.resume.challenge') {
+      fromSocket.simulateInbound({
+        status: 'OK',
+        action: 'sync.resume.challenge',
+        requestId: frame.requestId,
+        data: { connectionId: `simulated-connection-${fromDeviceId}` },
+      })
+      return
+    }
+
     if (action === 'sync.resume') {
       const sessionId = frame.sessionId as string
       const session = this.sessions[sessionId]
@@ -169,6 +179,7 @@ class SimulatedDynamoRelay {
         fromSocket.simulateInbound({
           status: 'ERROR',
           action: 'sync.resume',
+          requestId: frame.requestId,
           errorCode: 'SESSION_NOT_FOUND',
         })
         return

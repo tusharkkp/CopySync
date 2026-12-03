@@ -271,7 +271,6 @@ describe('SYNC: ClipSyncService Domain Suite', () => {
       },
     })
 
-    await resumePromise
     const state = service.getState()
     expect(state.storageMode).toBe('history')
     expect(state.retentionDays).toBe(7)
@@ -354,6 +353,7 @@ describe('SYNC: ClipSyncService Domain Suite', () => {
       },
     })
 
+    await resumePromise
     const state = service.getState()
     expect(state.storageMode).toBe('history')
     expect(state.retentionDays).toBe(30)
