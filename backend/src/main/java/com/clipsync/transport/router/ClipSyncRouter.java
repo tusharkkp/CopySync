@@ -633,9 +633,9 @@ public class ClipSyncRouter {
     }
 
     private APIGatewayV2WebSocketResponse handleSyncResume(String connectionId, WebSocketFrame frame) {
-        if (connectionId == null || frame.sessionId() == null || frame.deviceId() == null || frame.resumeSignature() == null) {
+        if (connectionId == null || frame.sessionId() == null || frame.deviceId() == null) {
             return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER,
-                "sessionId, deviceId, and resumeSignature are required");
+                "sessionId and deviceId are required");
         }
 
         Optional<Session> optSession = sessionRepository.findById(frame.sessionId());
@@ -650,6 +650,10 @@ public class ClipSyncRouter {
         }
         if (resumeDevice.get().status() != DeviceStatus.ACTIVE) {
             return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.DEVICE_REVOKED, "Device is not active in this session");
+        }
+        if (frame.resumeSignature() == null) {
+            return buildErrorResponse(400, frame.action(), frame.requestId(), ProtocolErrorCode.MISSING_PARAMETER,
+                "resumeSignature is required");
         }
         if (!verifyResumeSignature(resumeDevice.get(), connectionId, frame.sessionId(), frame.deviceId(), frame.resumeSignature())) {
             return buildErrorResponse(403, frame.action(), frame.requestId(), ProtocolErrorCode.UNAUTHORIZED, "Invalid device signature for session resume");
