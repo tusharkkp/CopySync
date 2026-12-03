@@ -15,7 +15,11 @@ export function uint8ArrayToBase64Url(bytes: Uint8Array): string {
 }
 
 export function base64UrlToUint8Array(base64url: string): Uint8Array {
-  // Restore standard Base64 characters and padding
+  if (!/^[A-Za-z0-9_-]*$/.test(base64url) || base64url.length % 4 === 1) {
+    throw new TypeError('Invalid Base64URL string')
+  }
+
+  // Restore standard Base64 characters and padding after validating the URL-safe alphabet.
   let base64 = base64url.replace(/-/g, '+').replace(/_/g, '/')
   while (base64.length % 4 !== 0) {
     base64 += '='
@@ -33,9 +37,12 @@ export function hexToUint8Array(hex: string): Uint8Array {
   if (cleanHex.length % 2 !== 0) {
     throw new Error('Hex string must have an even length')
   }
+  if (!/^[0-9a-fA-F]*$/.test(cleanHex)) {
+    throw new Error('Hex string must contain only hexadecimal characters')
+  }
   const bytes = new Uint8Array(cleanHex.length / 2)
   for (let i = 0; i < cleanHex.length; i += 2) {
-    bytes[i / 2] = parseInt(cleanHex.substring(i, i + 2), 16)
+    bytes[i / 2] = Number.parseInt(cleanHex.substring(i, i + 2), 16)
   }
   return bytes
 }

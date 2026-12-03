@@ -153,6 +153,34 @@ describe('TRANSPORT: WebSocketClient Suite', () => {
     expect(MockWebSocket.instances.length).toBe(2)
   })
 
+  it('setUrl() switches endpoint and preserves automatic reconnects', () => {
+    const client = new WebSocketClient({
+      url: 'wss://old.relay.com',
+      autoReconnect: true,
+      reconnectBaseMs: 100,
+      reconnectMaxMs: 200,
+      webSocketFactory: (url) => new MockWebSocket(url) as unknown as WebSocket,
+    })
+
+    client.connect()
+    const oldSocket = MockWebSocket.instances[0]
+    oldSocket.simulateOpen()
+
+    client.setUrl('wss://new.relay.com')
+    expect(client.getStatus()).toBe('connecting')
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(MockWebSocket.instances[1].url).toBe('wss://new.relay.com')
+
+    const newSocket = MockWebSocket.instances[1]
+    newSocket.simulateOpen()
+    newSocket.simulateClose()
+    expect(client.getStatus()).toBe('reconnecting')
+
+    vi.advanceTimersByTime(200)
+    expect(MockWebSocket.instances).toHaveLength(3)
+    expect(MockWebSocket.instances[2].url).toBe('wss://new.relay.com')
+  })
+
   it('disconnect() shuts down socket without scheduling reconnection', () => {
     const client = new WebSocketClient({
       url: 'wss://test.relay.com',

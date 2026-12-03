@@ -84,6 +84,80 @@ class FrameValidatorTest {
     }
 
     @Test
+    @DisplayName("SEC-W5: clipboard.update rejects incomplete or malformed snapshot metadata")
+    void testClipboardUpdateStructureValidation() {
+        String missingHeaderFields = """
+            {"v":1,"action":"clipboard.update","sessionId":"sess-1","header":{},"payload":{}}
+            """;
+        assertThatThrownBy(() -> validator.validateJson(missingHeaderFields))
+            .isInstanceOf(ValidationException.class)
+            .hasFieldOrPropertyWithValue("errorCode", ProtocolErrorCode.MISSING_PARAMETER);
+
+        String mismatchedSession = """
+            {
+              "v":1,"action":"clipboard.update","sessionId":"sess-1",
+              "header":{"sessionId":"sess-other","messageId":"m1","senderDeviceId":"d1",
+                "logicalClock":1,"keyEpoch":1,"contentType":"text/plain","plaintextBytes":1},
+              "payload":{"algorithm":"A256GCM","nonce":"n","ciphertext":"c"},
+              "snapshotSignature":"s","keyEnvelopes":[]
+            }
+            """;
+        assertThatThrownBy(() -> validator.validateJson(mismatchedSession))
+            .isInstanceOf(ValidationException.class)
+            .hasFieldOrPropertyWithValue("errorCode", ProtocolErrorCode.MISSING_PARAMETER);
+
+        String fractionalSize = """
+            {
+              "v":1,"action":"clipboard.update","sessionId":"sess-1",
+              "header":{"sessionId":"sess-1","messageId":"m1","senderDeviceId":"d1",
+                "logicalClock":1,"keyEpoch":1,"contentType":"text/plain","plaintextBytes":1.5},
+              "payload":{"algorithm":"A256GCM","nonce":"n","ciphertext":"c"},
+              "snapshotSignature":"s","keyEnvelopes":[]
+            }
+            """;
+        assertThatThrownBy(() -> validator.validateJson(fractionalSize))
+            .isInstanceOf(ValidationException.class)
+            .hasFieldOrPropertyWithValue("errorCode", ProtocolErrorCode.MISSING_PARAMETER);
+    }
+
+    @Test
+    @DisplayName("SEC-W5: clipboard.update rejects incomplete or malformed snapshot metadata")
+    void testClipboardUpdateStructureValidation() {
+        String missingHeaderFields = """
+            {"v":1,"action":"clipboard.update","sessionId":"sess-1","header":{},"payload":{}}
+            """;
+        assertThatThrownBy(() -> validator.validateJson(missingHeaderFields))
+            .isInstanceOf(ValidationException.class)
+            .hasFieldOrPropertyWithValue("errorCode", ProtocolErrorCode.MISSING_PARAMETER);
+
+        String mismatchedSession = """
+            {
+              "v":1,"action":"clipboard.update","sessionId":"sess-1",
+              "header":{"sessionId":"sess-other","messageId":"m1","senderDeviceId":"d1",
+                "logicalClock":1,"keyEpoch":1,"contentType":"text/plain","plaintextBytes":1},
+              "payload":{"algorithm":"A256GCM","nonce":"n","ciphertext":"c"},
+              "snapshotSignature":"s","keyEnvelopes":[]
+            }
+            """;
+        assertThatThrownBy(() -> validator.validateJson(mismatchedSession))
+            .isInstanceOf(ValidationException.class)
+            .hasFieldOrPropertyWithValue("errorCode", ProtocolErrorCode.MISSING_PARAMETER);
+
+        String fractionalSize = """
+            {
+              "v":1,"action":"clipboard.update","sessionId":"sess-1",
+              "header":{"sessionId":"sess-1","messageId":"m1","senderDeviceId":"d1",
+                "logicalClock":1,"keyEpoch":1,"contentType":"text/plain","plaintextBytes":1.5},
+              "payload":{"algorithm":"A256GCM","nonce":"n","ciphertext":"c"},
+              "snapshotSignature":"s","keyEnvelopes":[]
+            }
+            """;
+        assertThatThrownBy(() -> validator.validateJson(fractionalSize))
+            .isInstanceOf(ValidationException.class)
+            .hasFieldOrPropertyWithValue("errorCode", ProtocolErrorCode.MISSING_PARAMETER);
+    }
+
+    @Test
     @DisplayName("Valid frame parses cleanly into WebSocketFrame record")
     void testValidFrame() {
         String validJson = """

@@ -61,9 +61,13 @@ export class WebSocketClient {
 
   public setUrl(url: string): void {
     const shouldReconnect = this.status === 'connected' || this.status === 'connecting'
+    const shouldAutoReconnect = this.autoReconnect
     this.url = url
     if (shouldReconnect) {
+      // disconnect() disables automatic reconnects for explicit shutdowns.
+      // Preserve the configured policy when replacing a live endpoint.
       this.disconnect()
+      this.autoReconnect = shouldAutoReconnect
       this.connect()
     }
   }

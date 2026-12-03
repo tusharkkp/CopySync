@@ -19,6 +19,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.security.spec.ECGenParameterSpec;
+import java.util.Base64;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 @DisplayName("TRANSPORT: WebSocket Route Dispatching & Broadcast Suite")
@@ -259,6 +265,57 @@ class ClipSyncRouterTest {
     }
 
     @Test
+    @DisplayName("SEC-W6: an unbound connection cannot impersonate a registered device")
+    void testClipboardUpdateRejectsSpoofedDeviceIdentity() throws Exception {
+        router.handle(createEvent("$connect", "conn-auth-owner", null));
+        String createBody = """
+            {
+              "v": 1,
+              "action": "session.create",
+              "requestId": "req-auth-create",
+              "sessionId": "sess-auth-check",
+              "deviceId": "dev-owner",
+              "publicSigningKeyB64": "sign-owner",
+              "publicHpkeKeyB64": "hpke-owner",
+              "storageMode": "HISTORY"
+            }
+            """;
+        router.handle(createEvent("session.create", "conn-auth-owner", createBody));
+
+        router.handle(createEvent("$connect", "conn-untrusted", null));
+        String spoofedUpdate = """
+            {
+              "v": 1,
+              "action": "clipboard.update",
+              "requestId": "req-spoof",
+              "sessionId": "sess-auth-check",
+              "deviceId": "dev-owner",
+              "header": {
+                "sessionId": "sess-auth-check",
+                "messageId": "msg-spoof",
+                "senderDeviceId": "dev-owner",
+                "baseRevisionId": "",
+                "logicalClock": 1,
+                "keyEpoch": 1,
+                "contentType": "text/plain",
+                "plaintextBytes": 5
+              },
+              "payload": {"algorithm":"A256GCM","nonce":"nonce","ciphertext":"cipher"},
+              "snapshotSignature": "signature",
+              "keyEnvelopes": []
+            }
+            """;
+
+        APIGatewayV2WebSocketResponse response =
+            router.handle(createEvent("clipboard.update", "conn-untrusted", spoofedUpdate));
+
+        assertThat(response.getStatusCode()).isEqualTo(403);
+        assertThat(response.getBody()).contains("UNAUTHORIZED");
+        assertThat(clipboardRepo.listRevisions(Session.createDefault("sess-auth-check", StorageMode.HISTORY)))
+            .isEmpty();
+    }
+
+    @Test
     @DisplayName("ROUTE: session.create stores custom retentionDays for HISTORY mode")
     void testSessionCreateHistoryRetention() throws Exception {
         router.handle(createEvent("$connect", "conn-hist", null));
@@ -293,6 +350,12 @@ class ClipSyncRouterTest {
     @Test
     @DisplayName("ROUTE: sync.resume retrieves latest snapshot and revisions for HISTORY session")
     void testSyncResumeHistory() throws Exception {
+        KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("EC");
+        keyPairGenerator.initialize(new ECGenParameterSpec("secp256r1"));
+        KeyPair resumeKeyPair = keyPairGenerator.generateKeyPair();
+        String publicSigningKeyB64 = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(resumeKeyPair.getPublic().getEncoded());
+
         router.handle(createEvent("$connect", "conn-resume", null));
 
         // Create HISTORY session
@@ -303,12 +366,12 @@ class ClipSyncRouterTest {
               "requestId": "req-c3",
               "sessionId": "sess-resume-01",
               "deviceId": "dev-res-1",
-              "publicSigningKeyB64": "sign-1",
+              "publicSigningKeyB64": "%s",
               "publicHpkeKeyB64": "hpke-1",
               "storageMode": "HISTORY",
               "retentionDays": 7
             }
-            """;
+            """.formatted(publicSigningKeyB64);
         router.handle(createEvent("session.create", "conn-resume", createBody));
 
         // Add 2 clipboard updates
@@ -342,16 +405,47 @@ class ClipSyncRouterTest {
             """;
         router.handle(createEvent("clipboard.update", "conn-resume", up2));
 
-        // Call sync.resume
+        // A reconnect starts on an unbound socket. First fetch a connection-scoped
+        // challenge, then prove possession of the device's registered signing key.
+        router.handle(createEvent("$connect", "conn-resume-new", null));
+        String challengeBody = """
+            {
+              "v": 1,
+              "action": "sync.resume.challenge",
+              "requestId": "req-res-challenge",
+              "sessionId": "sess-resume-01",
+              "deviceId": "dev-res-1"
+            }
+            """;
+        APIGatewayV2WebSocketResponse challengeResp =
+            router.handle(createEvent("sync.resume.challenge", "conn-resume-new", challengeBody));
+        WebSocketResponse challengeData = objectMapper.readValue(challengeResp.getBody(), WebSocketResponse.class);
+        String challengeConnectionId = challengeData.data().get("connectionId").asText();
+        assertThat(challengeConnectionId).isEqualTo("conn-resume-new");
+        assertThat(connectionRepo.findByConnectionId("conn-resume-new").get().sessionId()).isEqualTo("UNBOUND");
+
+        String proofPayload = "{\"connectionId\":\"conn-resume-new\",\"deviceId\":\"dev-res-1\","
+            + "\"purpose\":\"clipsync-session-resume-v1\",\"sessionId\":\"sess-resume-01\"}";
+        Signature signer = Signature.getInstance("SHA256withECDSA");
+        signer.initSign(resumeKeyPair.getPrivate());
+        signer.update(proofPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String resumeSignature = Base64.getUrlEncoder().withoutPadding().encodeToString(signer.sign());
+
         String resumeBody = """
             {
               "v": 1,
               "action": "sync.resume",
               "requestId": "req-res-check",
-              "sessionId": "sess-resume-01"
+              "sessionId": "sess-resume-01",
+              "deviceId": "dev-res-1",
+              "resumeSignature": "%s"
             }
-            """;
-        APIGatewayV2WebSocketResponse resumeResp = router.handle(createEvent("sync.resume", "conn-resume", resumeBody));
+            """.formatted(resumeSignature);
+        APIGatewayV2WebSocketResponse resumeResp =
+            router.handle(createEvent("sync.resume", "conn-resume-new", resumeBody));
+        assertThat(connectionRepo.findByConnectionId("conn-resume-new")).isPresent();
+        assertThat(connectionRepo.findByConnectionId("conn-resume-new").get().sessionId()).isEqualTo("sess-resume-01");
+        assertThat(connectionRepo.findByConnectionId("conn-resume-new").get().deviceId()).isEqualTo("dev-res-1");
         assertThat(resumeResp.getStatusCode()).isEqualTo(200);
 
         WebSocketResponse resData = objectMapper.readValue(resumeResp.getBody(), WebSocketResponse.class);
@@ -360,6 +454,42 @@ class ClipSyncRouterTest {
         assertThat(resData.data().get("retentionDays").asInt()).isEqualTo(7);
         assertThat(resData.data().get("latestSnapshot").get("messageId").asText()).isEqualTo("msg-002");
         assertThat(resData.data().get("revisions").size()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("SEC-W7: a claimed device ID cannot resume without a signing proof")
+    void testSyncResumeRejectsMissingSignature() throws Exception {
+        router.handle(createEvent("$connect", "conn-resume-owner", null));
+        String createBody = """
+            {
+              "v": 1,
+              "action": "session.create",
+              "requestId": "req-resume-owner",
+              "sessionId": "sess-resume-auth",
+              "deviceId": "dev-resume-owner",
+              "publicSigningKeyB64": "not-a-key",
+              "publicHpkeKeyB64": "hpke-key",
+              "storageMode": "HISTORY"
+            }
+            """;
+        router.handle(createEvent("session.create", "conn-resume-owner", createBody));
+
+        router.handle(createEvent("$connect", "conn-resume-attacker", null));
+        String resumeBody = """
+            {
+              "v": 1,
+              "action": "sync.resume",
+              "requestId": "req-resume-spoof",
+              "sessionId": "sess-resume-auth",
+              "deviceId": "dev-resume-owner"
+            }
+            """;
+        APIGatewayV2WebSocketResponse response =
+            router.handle(createEvent("sync.resume", "conn-resume-attacker", resumeBody));
+
+        assertThat(response.getStatusCode()).isEqualTo(400);
+        assertThat(response.getBody()).contains("MISSING_PARAMETER");
+        assertThat(connectionRepo.findByConnectionId("conn-resume-attacker").get().sessionId()).isEqualTo("UNBOUND");
     }
 
     @Test
@@ -411,7 +541,8 @@ class ClipSyncRouterTest {
               "v": 1,
               "action": "session.close",
               "requestId": "req-close-exec",
-              "sessionId": "sess-to-close"
+              "sessionId": "sess-to-close",
+              "deviceId": "dev-to-close"
             }
             """;
         APIGatewayV2WebSocketResponse closeResp = router.handle(createEvent("session.close", "conn-close-test", closeBody));
